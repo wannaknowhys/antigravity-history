@@ -8,6 +8,7 @@ build/
 *.whl
 .venv/
 venv/
+uv.lock
 .env
 
 # Export outputs
