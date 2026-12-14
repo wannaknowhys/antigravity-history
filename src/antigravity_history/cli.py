@@ -139,6 +139,62 @@ def _merge_disk_conversations(
     return disk_only
 
 
+def _warmup_unindexed(
+    summaries: dict,
+    cascade_ep: dict,
+    candidates: set[str],
+    endpoints: list[dict],
+    log: Optional[Console] = None,
+) -> set[str]:
+    """Load unindexed conversations into the LanguageServer (on-demand, small
+    step window — same mechanism as `recover`) so a fresh trajectory listing
+    returns their real titles, then refresh their summaries in place.
+
+    Best-effort: conversations that fail to load keep their local titles.
+    Returns the set of cascade IDs refreshed from the API listing.
+    """
+    log = log or console
+    todo = [cid for cid in candidates if cid in summaries]
+    if not todo:
+        return set()
+    log.print(
+        f"[dim]Warmup: loading {len(todo)} unindexed conversation(s) "
+        f"into LanguageServer...[/dim]"
+    )
+
+    def _load(cid: str) -> None:
+        ep = cascade_ep.get(cid) or endpoints[0]
+        try:
+            get_trajectory_steps(ep["port"], ep["csrf"], cid, step_count=5)
+        except Exception:
+            pass  # the re-fetch below decides what we actually got
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(_load, todo))
+
+    fresh, fresh_ep, _ = get_all_trajectories_merged(endpoints)
+    refreshed: set[str] = set()
+    updated = 0
+    for cid in todo:
+        api_info = fresh.get(cid)
+        if not api_info:
+            continue
+        old = summaries[cid]
+        merged = {**old, **api_info}  # API fields win; disk fills gaps
+        summaries[cid] = merged
+        if cid in fresh_ep:
+            cascade_ep[cid] = fresh_ep[cid]
+        refreshed.add(cid)
+        if merged.get("summary") != old.get("summary"):
+            updated += 1
+    if updated:
+        log.print(
+            f"[dim]Warmup: {updated} conversation(s) now have "
+            f"LanguageServer titles.[/dim]"
+        )
+    return refreshed
+
+
 # ════════════════════════════════
 # export subcommand
 # ════════════════════════════════
@@ -157,6 +213,11 @@ def export(
     ids: Optional[list[str]] = typer.Option(None, "--id", help="Export specific cascade ID(s)"),
     thinking: bool = typer.Option(False, "--thinking", help="Include AI thinking process"),
     full: bool = typer.Option(False, "--full", help="Include all extended fields (thinking+diff+output)"),
+    warmup: bool = typer.Option(
+        True, "--warmup/--no-warmup",
+        help="Load unindexed conversations into the LanguageServer first so "
+             "exported titles match the app (default: on)",
+    ),
     port: Optional[int] = typer.Option(None, "--port", help="Manually specify port"),
     token: Optional[str] = typer.Option(None, "--token", help="Manually specify CSRF token"),
 ):
@@ -183,6 +244,7 @@ def export(
         console.print(f"[dim]  [yellow]LS endpoints failed: {len(failed_eps)}[/yellow][/dim]")
 
     default_ep = endpoints[0]
+    api_indexed = set(summaries.keys())
 
     # Merge on-disk conversations (.db files + local index) not tracked by the API
     _merge_disk_conversations(summaries, cascade_ep, default_ep, log=console)
@@ -213,6 +275,12 @@ def export(
     if not summaries:
         console.print("[yellow]No conversations match the criteria.[/yellow]")
         raise typer.Exit(0)
+
+    # Warm up unindexed conversations so exported titles match the app
+    if warmup:
+        _warmup_unindexed(
+            summaries, cascade_ep, set(summaries) - api_indexed, endpoints, log=console,
+        )
 
     # Create output directory
     output_dir = Path(output)
@@ -362,6 +430,11 @@ def list_conversations(
     limit: int = typer.Option(50, "-n", "--limit", help="Max number of conversations to show"),
     today: bool = typer.Option(False, "--today", help="Show only today's conversations"),
     json_output: bool = typer.Option(False, "--json", help="Output as JSON (pipe-friendly)"),
+    warmup: bool = typer.Option(
+        True, "--warmup/--no-warmup",
+        help="Load unindexed conversations into the LanguageServer first so "
+             "listed titles match the app (default: on)",
+    ),
     port: Optional[int] = typer.Option(None, "--port", help="Manually specify port"),
     token: Optional[str] = typer.Option(None, "--token", help="Manually specify CSRF token"),
 ):
@@ -372,6 +445,7 @@ def list_conversations(
 
     endpoints = _discover_endpoints(port, token, log=out)
     summaries, cascade_ep, _ = get_all_trajectories_merged(endpoints)
+    api_indexed = set(summaries.keys())
 
     # Merge full on-disk history (the API only indexes loaded workspaces)
     disk_only = _merge_disk_conversations(
@@ -384,6 +458,14 @@ def list_conversations(
             k: v for k, v in summaries.items()
             if v.get("lastModifiedTime", "").startswith(today_str)
         }
+
+    # Warm up unindexed conversations so listed titles match the app
+    refreshed: set[str] = set()
+    if warmup:
+        refreshed = _warmup_unindexed(
+            summaries, cascade_ep, set(summaries) - api_indexed, endpoints, log=out,
+        )
+    effective_disk = disk_only - refreshed
 
     sorted_items = sorted(
         summaries.items(),
@@ -401,7 +483,7 @@ def list_conversations(
                 "step_count": info.get("stepCount", 0),
                 "last_modified": info.get("lastModifiedTime", ""),
                 "created": info.get("createdTime", ""),
-                "source": "disk" if cid in disk_only else "api",
+                "source": "disk" if cid in effective_disk else "api",
             })
         print(json_mod.dumps(records, indent=2, ensure_ascii=False))
     else:
@@ -419,7 +501,7 @@ def list_conversations(
                 str(i + 1),
                 t,
                 str(info.get("stepCount", "?")),
-                "disk" if cid in disk_only else "api",
+                "disk" if cid in effective_disk else "api",
                 escape(info.get("summary", "?")[:50]),
                 cid[:8] + "...",
             )
@@ -514,6 +596,11 @@ def recover(
 
 @app.command()
 def info(
+    warmup: bool = typer.Option(
+        True, "--warmup/--no-warmup",
+        help="Load unindexed conversations into the LanguageServer first so "
+             "the API/disk split reflects the app (default: on)",
+    ),
     port: Optional[int] = typer.Option(None, "--port", help="Manually specify port"),
     token: Optional[str] = typer.Option(None, "--token", help="Manually specify CSRF token"),
 ):
@@ -522,12 +609,21 @@ def info(
 
     endpoints = _discover_endpoints(port, token)
     summaries, cascade_ep, _ = get_all_trajectories_merged(endpoints)
+    api_indexed = set(summaries.keys())
     disk_only = _merge_disk_conversations(
         summaries, cascade_ep, endpoints[0], log=console,
     )
 
+    # Warm up unindexed conversations so the split below reflects the app
+    refreshed: set[str] = set()
+    if warmup:
+        refreshed = _warmup_unindexed(
+            summaries, cascade_ep, set(summaries) - api_indexed, endpoints, log=console,
+        )
+    disk_n = len(disk_only) - len(refreshed & disk_only)
+
     console.print(f"  LanguageServer endpoints: {len(endpoints)}")
-    console.print(f"  Total conversations: {len(summaries)} (API: {len(summaries) - len(disk_only)}, disk: {len(disk_only)})")
+    console.print(f"  Total conversations: {len(summaries)} (API: {len(summaries) - disk_n}, disk: {disk_n})")
 
     if summaries:
         sorted_items = sorted(
