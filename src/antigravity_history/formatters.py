@@ -60,13 +60,16 @@ def _format_message_md(msg: dict) -> list[str]:
     role = msg.get("role", "")
     content = msg.get("content", "")
     timestamp = msg.get("timestamp", "")
-    ts_suffix = f"  `{timestamp[:19]}`" if timestamp else ""
+    ts_suffix = f"  `{timestamp}`" if timestamp else ""
 
     lines = []
 
     if role == "user":
         lines.append(f"## 🧑 User{ts_suffix}")
         lines.append(content)
+        if msg.get("active_file"):
+            lang = f" ({msg['editor_language']})" if msg.get("editor_language") else ""
+            lines.append(f"*Active file: `{msg['active_file']}`{lang}*")
         lines.append("")
 
     elif role == "assistant":
@@ -89,6 +92,8 @@ def _format_message_md(msg: dict) -> list[str]:
             extras.append(f"Stop: `{msg['stop_reason']}`")
         if msg.get("thinking_duration"):
             extras.append(f"Think: `{msg['thinking_duration']}`")
+        if msg.get("message_id"):
+            extras.append(f"ID: `{msg['message_id']}`")
         if extras:
             lines.append("")
             lines.append(f"*{' | '.join(extras)}*")
@@ -104,13 +109,17 @@ def _format_message_md(msg: dict) -> list[str]:
             if diff:
                 lines.append("")
                 lines.append("```diff")
-                # Truncate overly long diff
-                if len(diff) > 3000:
-                    lines.append(diff[:3000])
-                    lines.append(f"... (truncated, {len(diff)} chars total)")
-                else:
-                    lines.append(diff)
+                lines.append(diff)
                 lines.append("```")
+            artifact_bits = []
+            if msg.get("artifact_type"):
+                artifact_bits.append(f"Type: `{msg['artifact_type']}`")
+            if msg.get("artifact_summary"):
+                artifact_bits.append(str(msg["artifact_summary"]))
+            if msg.get("is_artifact"):
+                artifact_bits.append("artifact")
+            if artifact_bits:
+                lines.append(f"*{' | '.join(artifact_bits)}*")
 
         elif tool_name == "run_command":
             cwd = msg.get("cwd", "")
@@ -129,17 +138,15 @@ def _format_message_md(msg: dict) -> list[str]:
                 lines.append("<details><summary>📤 Output</summary>")
                 lines.append("")
                 lines.append("```")
-                if len(output) > 5000:
-                    lines.append(output[:5000])
-                    lines.append(f"... (truncated, {len(output)} chars total)")
-                else:
-                    lines.append(output)
+                lines.append(output)
                 lines.append("```")
                 lines.append("")
                 lines.append("</details>")
 
         elif tool_name == "search_web":
             lines.append(f"Query: {content}")
+            if msg.get("search_provider"):
+                lines.append(f"Provider: `{msg['search_provider']}`")
             search_summary = msg.get("search_summary")
             if search_summary:
                 lines.append("")
@@ -165,7 +172,7 @@ def _format_message_md(msg: dict) -> list[str]:
         else:
             # Other tool types
             if content:
-                lines.append(f"`{content[:500]}`")
+                lines.append(f"`{content}`")
 
         lines.append("")
 
@@ -191,12 +198,17 @@ def build_conversation_record(
     record = {
         "cascade_id": cascade_id,
         "title": title,
+        "status": metadata.get("status", ""),
         "step_count": metadata.get("stepCount", 0),
         "created_time": metadata.get("createdTime", ""),
         "last_modified_time": metadata.get("lastModifiedTime", ""),
+        "last_user_input_time": metadata.get("lastUserInputTime", ""),
         "messages": messages,
     }
     workspaces = metadata.get("workspaces", [])
+    if not workspaces:
+        # fallback: try trajectoryMetadata.workspaces (parity with Markdown)
+        workspaces = metadata.get("trajectoryMetadata", {}).get("workspaces", [])
     if workspaces:
         ws_uris = [w.get("workspaceFolderAbsoluteUri", "")
                     for w in workspaces
