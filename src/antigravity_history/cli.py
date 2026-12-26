@@ -28,6 +28,7 @@ except ImportError:
 
 from antigravity_history import __version__
 from antigravity_history.discovery import (
+    detect_port_scheme,
     discover_language_servers,
     find_all_endpoints,
     find_working_endpoint,
@@ -67,8 +68,9 @@ def _discover_endpoints(
     """Discover all available LS endpoints; exit on failure."""
     log = log or console
     if port and token:
-        log.print(f"[dim]Using manual config: port={port}[/dim]")
-        return [{"port": port, "csrf": token, "pid": 0}]
+        scheme = detect_port_scheme(port, token)
+        log.print(f"[dim]Using manual config: {scheme}://localhost:{port}[/dim]")
+        return [{"port": port, "csrf": token, "pid": 0, "scheme": scheme}]
 
     log.print("[dim]Discovering LanguageServer...[/dim]")
     servers = discover_language_servers()
@@ -132,7 +134,11 @@ def _merge_disk_conversations(
                 "summary": f"[unindexed] {cid[:8]}...",
                 "stepCount": 1000,
             }
-            cascade_ep[cid] = {"port": default_ep["port"], "csrf": default_ep["csrf"]}
+            cascade_ep[cid] = {
+                "port": default_ep["port"],
+                "csrf": default_ep["csrf"],
+                "scheme": default_ep.get("scheme", "https"),
+            }
             disk_only.add(cid)
     if disk_only:
         log.print(f"[dim]  Unindexed on-disk conversations: {len(disk_only)}[/dim]")
@@ -165,7 +171,10 @@ def _warmup_unindexed(
     def _load(cid: str) -> None:
         ep = cascade_ep.get(cid) or endpoints[0]
         try:
-            get_trajectory_steps(ep["port"], ep["csrf"], cid, step_count=5)
+            get_trajectory_steps(
+                ep["port"], ep["csrf"], cid, step_count=5,
+                scheme=ep.get("scheme", "https"),
+            )
         except Exception:
             pass  # the re-fetch below decides what we actually got
 
@@ -258,7 +267,11 @@ def export(
                     "summary": f"[on-demand] {cid[:8]}...",
                     "stepCount": 1000,
                 }
-                cascade_ep[cid] = {"port": default_ep["port"], "csrf": default_ep["csrf"]}
+                cascade_ep[cid] = {
+                    "port": default_ep["port"],
+                    "csrf": default_ep["csrf"],
+                    "scheme": default_ep.get("scheme", "https"),
+                }
         wanted = {k for k in summaries for cid in ids if k == cid or k.startswith(cid)}
         summaries = {k: v for k, v in summaries.items() if k in wanted}
         console.print(f"[dim]  Filtered by --id: {len(summaries)}[/dim]")
@@ -297,8 +310,11 @@ def export(
     def _fetch_one(cascade_id, info):
         title = info.get("summary", "Untitled")
         step_count = info.get("stepCount", 1000)
-        ep = cascade_ep.get(cascade_id, {"port": default_ep["port"], "csrf": default_ep["csrf"]})
-        steps = get_trajectory_steps(ep["port"], ep["csrf"], cascade_id, step_count)
+        ep = cascade_ep.get(cascade_id, default_ep)
+        steps = get_trajectory_steps(
+            ep["port"], ep["csrf"], cascade_id, step_count,
+            scheme=ep.get("scheme", "https"),
+        )
         messages = parse_steps(steps, level)
         return cascade_id, title, info, messages
 
@@ -536,6 +552,7 @@ def recover(
     endpoints = _discover_endpoints(port, token)
     default_ep = endpoints[0]
     p, c = default_ep["port"], default_ep["csrf"]
+    scheme = default_ep.get("scheme", "https")
 
     # Indexed conversations (merged from all LS instances)
     indexed, _, _ = get_all_trajectories_merged(endpoints)
@@ -568,7 +585,7 @@ def recover(
             continue
 
         # Try on-demand loading via API
-        result = get_trajectory_steps(p, c, cascade_id, step_count=5)
+        result = get_trajectory_steps(p, c, cascade_id, step_count=5, scheme=scheme)
         if result:
             activated.append(cascade_id)
             console.print(f"  [green]Activated[/green] {cascade_id[:8]}... ({size_kb}KB, {len(result)}+ steps) {title}")

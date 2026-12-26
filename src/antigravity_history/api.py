@@ -27,20 +27,22 @@ def call_api(
     method: str,
     params: Optional[dict] = None,
     timeout: int = 15,
+    scheme: str = "https",
 ) -> Optional[dict]:
     """Call LanguageServer gRPC-Web API.
 
     Args:
         port: Local port
-        csrf_token: CSRF token extracted from process args
+        csrf_token: CSRF token extracted from process args or daemon hub file
         method: API method name (e.g. "GetAllCascadeTrajectories")
         params: Request body
         timeout: Timeout in seconds
+        scheme: URL scheme ("https" or "http")
 
     Returns:
         Response JSON dict, or None on failure
     """
-    url = f"https://localhost:{port}/{BASE_PATH}/{method}"
+    url = f"{scheme}://localhost:{port}/{BASE_PATH}/{method}"
     headers = {
         "Content-Type": "application/json",
         "Connect-Protocol-Version": "1",
@@ -61,9 +63,13 @@ def call_api(
     return None
 
 
-def get_all_trajectories(port: int, csrf: str) -> dict[str, Any]:
+def get_all_trajectories(
+    port: int, csrf: str, scheme: str = "https"
+) -> dict[str, Any]:
     """Get all conversation summaries from a single LS instance."""
-    result = call_api(port, csrf, "GetAllCascadeTrajectories", timeout=3)
+    result = call_api(
+        port, csrf, "GetAllCascadeTrajectories", timeout=3, scheme=scheme
+    )
     if not result:
         return {}
     return result.get("trajectorySummaries", {})
@@ -73,12 +79,12 @@ def get_all_trajectories_merged(endpoints: list[dict]) -> tuple[dict[str, Any], 
     """Query all LS instances and merge/deduplicate conversation summaries.
 
     Args:
-        endpoints: [{"port": int, "csrf": str, "pid": int}, ...]
+        endpoints: [{"port": int, "csrf": str, "pid": int, "scheme": str}, ...]
 
     Returns:
         (merged_summaries, cascade_to_endpoint, failed_endpoints)
         - merged_summaries: {cascadeId: summary_dict}
-        - cascade_to_endpoint: {cascadeId: {"port": int, "csrf": str}}
+        - cascade_to_endpoint: {cascadeId: {"port": int, "csrf": str, "scheme": str}}
         - failed_endpoints: [(port, error_str)] for endpoints that timed out or failed
     """
     import concurrent.futures
@@ -87,7 +93,9 @@ def get_all_trajectories_merged(endpoints: list[dict]) -> tuple[dict[str, Any], 
     failed_eps = []
 
     def fetch(ep):
-        return ep, get_all_trajectories(ep["port"], ep["csrf"])
+        return ep, get_all_trajectories(
+            ep["port"], ep["csrf"], scheme=ep.get("scheme", "https")
+        )
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, max(1, len(endpoints)))) as executor:
         futures = {executor.submit(fetch, ep): ep for ep in endpoints}
@@ -101,7 +109,11 @@ def get_all_trajectories_merged(endpoints: list[dict]) -> tuple[dict[str, Any], 
                     for cid, info in summaries.items():
                         if cid not in merged:
                             merged[cid] = info
-                            cascade_ep[cid] = {"port": ep["port"], "csrf": ep["csrf"]}
+                            cascade_ep[cid] = {
+                                "port": ep["port"],
+                                "csrf": ep["csrf"],
+                                "scheme": ep.get("scheme", "https"),
+                            }
             except Exception as e:
                 failed_eps.append((ep["port"], str(e)))
 
@@ -109,7 +121,11 @@ def get_all_trajectories_merged(endpoints: list[dict]) -> tuple[dict[str, Any], 
 
 
 def get_trajectory_steps(
-    port: int, csrf: str, cascade_id: str, step_count: int = 1000
+    port: int,
+    csrf: str,
+    cascade_id: str,
+    step_count: int = 1000,
+    scheme: str = "https",
 ) -> list[dict]:
     """Get all steps for a conversation.
 
@@ -118,6 +134,7 @@ def get_trajectory_steps(
     Args:
         cascade_id: Conversation UUID
         step_count: Estimated step count (used to set endIndex)
+        scheme: URL scheme ("https" or "http")
 
     Returns:
         List of steps
@@ -126,6 +143,7 @@ def get_trajectory_steps(
         port, csrf, "GetCascadeTrajectorySteps",
         {"cascadeId": cascade_id, "startIndex": 0, "endIndex": step_count + 10},
         timeout=30,
+        scheme=scheme,
     )
     if not result:
         return []
